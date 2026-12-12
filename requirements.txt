@@ -1,0 +1,12 @@
+torch
+transformers
+datasets
+trl
+peft
+bitsandbytes
+accelerate
+wandb
+huggingface_hub
+numpy
+pandas
+matplotlib
