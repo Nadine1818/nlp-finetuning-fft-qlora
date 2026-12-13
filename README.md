@@ -8,7 +8,7 @@ A hands-on comparison of three ways to adapt a language model to **Python code g
 | 2 | Supervised fine-tuning with **QLoRA** (4-bit NF4 + LoRA) | `Qwen/Qwen2-1.5B-Instruct` | 2,500-example subset of the same dataset |
 | 3 | **DPO** preference alignment with a β sweep | The QLoRA-tuned Qwen2 adapter | `jondurbin/truthy-dpo-v0.1` (1,016 preference pairs) |
 
-Everything lives in one notebook, [`nlp_finetuning_fft_qlora.ipynb`](nlp_finetuning_fft_qlora.ipynb), with outputs kept so you can read the results without re-running anything. It was run on a single Kaggle T4 GPU.
+Everything lives in one notebook, [`nlp_finetuning_fft_qlora.ipynb`](nlp_finetuning_fft_qlora.ipynb), with outputs kept so you can read the results without re-running anything. It was run on Kaggle T4 GPUs (Part 1 on two T4s via `DataParallel`; Parts 2 and 3 on one).
 
 ---
 
@@ -40,7 +40,7 @@ jondurbin/truthy-dpo-v0.1 ──────────────────
 - Loads `xlm-roberta-base` with a **causal-LM head** (`AutoModelForCausalLM`, `ignore_mismatched_sizes=True`). The model was pretrained with masked LM, so this is deliberately off-label and serves as a full-fine-tuning baseline.
 - Prompt template: `Instruction: … / Input: … / Response: …`, tokenized to 128 tokens, 90/10 train/eval split.
 - Loaded with `is_decoder=True` so attention is causal (without it the bidirectional encoder sees future tokens and the labels leak).
-- 2 epochs, AdamW, LR 5e-5, batch 4 × 2 gradient accumulation, FP32, gradient checkpointing. All 278.3M parameters are trainable.
+- 2 epochs, AdamW, LR 5e-5, per-device batch 4 × 2 gradient accumulation (effective batch 16 on the 2×T4 run), FP32, gradient checkpointing. All 278.3M parameters are trainable.
 
 ### Part 2: QLoRA supervised fine-tuning (Qwen2-1.5B-Instruct)
 
@@ -73,7 +73,16 @@ The β = 0.5 adapter is merged into the base model for inference.
 
 ## Results
 
-**FFT (XLM-RoBERTa):** *pending rerun.* The first run (without `is_decoder=True`) reported eval loss 0.0001 and perplexity 1.00, which was a label-leakage artifact and has been discarded. The notebook is fixed and its Part 1 outputs are cleared. Rerun Part 1 and record the eval loss and perplexity here.
+**FFT (XLM-RoBERTa, causal attention):**
+
+| Epoch | Train loss | Validation loss |
+|---|---|---|
+| 1 | 1.580 | 1.443 |
+| 2 | 1.389 | 1.300 |
+
+Final eval loss **1.2998**, perplexity **3.67** (about 2 h 10 min of training on 2×T4). Loss falls steadily with no train/validation gap, which is the expected shape. The first run, without `is_decoder=True`, reported eval loss 0.0001 and perplexity 1.00; that was a label-leakage artifact and has been replaced. Perplexity is computed over the full prompt-plus-response text, so it is not directly comparable with the Qwen runs.
+
+The greedy sample for "write a factorial function" is now real text and code-shaped, but not correct or coherent Python. This is the expected ceiling for an encoder-pretrained model and is what the QLoRA stage improves on.
 
 **SFT vs. DPO (β = 0.5):** one sampled completion per prompt (temperature 0.7), so treat this as qualitative evidence only.
 
@@ -89,7 +98,7 @@ The β = 0.5 adapter is merged into the base model for inference.
 
 ## Limitations and lessons learned
 
-- **Fixed: label leakage in the FFT run.** XLM-RoBERTa is a *bidirectional* encoder. Loaded as a causal LM without `is_decoder=True` (Transformers warns about this), its attention could see future tokens, so next-token labels leaked into the input. That produced the near-zero loss and degenerate generations. The notebook now sets `is_decoder=True`; the FFT results need to be regenerated.
+- **Fixed: label leakage in the FFT run.** XLM-RoBERTa is a *bidirectional* encoder. Loaded as a causal LM without `is_decoder=True` (Transformers warns about this), its attention could see future tokens, so next-token labels leaked into the input. That produced the near-zero loss and degenerate generations. The notebook now sets `is_decoder=True`; the FFT results above come from the corrected run.
 - **Encoder-based FFT is a weak code generator.** Even with causal attention, XLM-RoBERTa was pretrained as an encoder, so expect it to trail Qwen2 by a wide margin. It serves as a baseline, not a competitor.
 - **Small-sample comparison.** QLoRA used 2,500 of 49,626 examples for one epoch. SFT and DPO differences come from single sampled generations, not a benchmark. Metrics such as pass@k on HumanEval or MBPP and a refusal-rate benchmark would be the next step.
 - **The β choice is qualitative.** It is based on reward curves in W&B, not on a held-out evaluation.
