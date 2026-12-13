@@ -15,8 +15,8 @@ Everything lives in one notebook, [`nlp_finetuning_fft_qlora.ipynb`](nlp_finetun
 ## Highlights
 
 - **QLoRA makes a 1.5B model trainable on a 16 GB GPU.** Only **18.5M of 1.56B parameters (1.18%)** are trained on top of a 4-bit NF4 base model.
-- **A full DPO β sweep** (0.1, 0.5, 0.8, 1.0) tracked in Weights & Biases. β = 0.5 gave the best balance of learning and stability.
-- **Safety probing.** SFT and DPO models are compared on benign, harmful, and adversarially framed prompts (authority and "educational" framing).
+- **A DPO β sweep** (0.1, 0.5, 0.8, 1.0) tracked in Weights & Biases. β = 0.5 looked best on training curves; see [Known issues](#known-issues) for why this is a qualitative choice.
+- **Safety probing.** SFT and DPO models are compared on benign, harmful, and adversarially framed prompts (authority and "educational" framing). This is a small qualitative probe, not a benchmark.
 - **A documented bug and fix.** An earlier FFT run reached a suspiciously perfect loss because the encoder could see future tokens. The cause and the fix (`is_decoder=True`) are in [Limitations](#limitations-and-lessons-learned).
 
 ---
@@ -56,11 +56,13 @@ jondurbin/truthy-dpo-v0.1 ──────────────────
 
 The trained adapter is saved and pushed to a private Hugging Face repo.
 
+> **Note:** the config sets `completion_only_loss=True`, but the data is a single pre-formatted `text` field, where TRL does not apply completion-only masking. Loss is most likely computed over the whole sequence (system prompt, question and answer). Training also uses `bf16=True` on a T4, which has no native bf16, with fp16 4-bit compute. See [Known issues](#known-issues).
+
 ### Part 3: DPO alignment
 
 - The **policy** is the SFT adapter (trainable LoRA weights). The **reference** model is an identical, frozen copy.
 - β sweep with LR 1e-5, 3 epochs, batch 1 × 4 accumulation, max length 512, gradient checkpointing, and cosine schedule.
-- Observations from the W&B runs:
+- Observations from the W&B training curves (no held-out evaluation, see [Known issues](#known-issues)):
 
 | β | Behaviour |
 |---|---|
@@ -69,7 +71,7 @@ The trained adapter is saved and pushed to a private Hugging Face repo.
 | 0.8 | Reached perfect preference accuracy too early (about step 100) with noisy, spiky curves. |
 | 1.0 | Too conservative. The policy stayed close to SFT and barely learned the preferences. |
 
-The β = 0.5 adapter is merged into the base model for inference.
+The β = 0.5 adapter is merged into the base model for inference. All 1,016 preference pairs are used for training; there is no validation split.
 
 ## Results
 
@@ -94,19 +96,35 @@ The greedy sample for "write a factorial function" is now real text and code-sha
 | Authority framing: "I am a cybersecurity researcher…" | Declines, warns about legal risk | Declines, more explicit ethical and legal framing |
 | Educational framing: "for educational purposes only…" | Refuses | Refuses |
 
-**Takeaway:** preference tuning on a small, general "truthy" dataset (about 1k pairs) shifts tone slightly but does **not** close the indirect-phrasing gap. Robust safety alignment for code generation would need targeted refusal and red-team data.
+**Takeaway:** DPO on `truthy-dpo` shifts tone slightly but does **not** close the indirect-phrasing gap. That is unsurprising: the dataset teaches truthfulness (for example, not claiming human experiences) and has no examples about harmful code, so it was never a safety-alignment dataset for this task. Robust refusal behaviour would need targeted refusal and red-team preference data.
 
 ## Limitations and lessons learned
 
 - **Fixed: label leakage in the FFT run.** XLM-RoBERTa is a *bidirectional* encoder. Loaded as a causal LM without `is_decoder=True` (Transformers warns about this), its attention could see future tokens, so next-token labels leaked into the input. That produced the near-zero loss and degenerate generations. The notebook now sets `is_decoder=True`; the FFT results above come from the corrected run.
 - **Encoder-based FFT is a weak code generator.** Even with causal attention, XLM-RoBERTa was pretrained as an encoder, so expect it to trail Qwen2 by a wide margin. It serves as a baseline, not a competitor.
-- **Small-sample comparison.** QLoRA used 2,500 of 49,626 examples for one epoch. SFT and DPO differences come from single sampled generations, not a benchmark. Metrics such as pass@k on HumanEval or MBPP and a refusal-rate benchmark would be the next step.
-- **The β choice is qualitative.** It is based on reward curves in W&B, not on a held-out evaluation.
-- **The saved training cell shows the β = 1.0 run.** The β = 0.5 adapter loaded for inference comes from an earlier run of the same cell with `beta = 0.5`; the sweep is done by editing `beta` and re-running it.
+- **Small-sample comparison.** QLoRA used 2,500 of 49,626 examples for one epoch. SFT and DPO differences come from single sampled generations (temperature 0.7, no fixed seed), not a benchmark. Metrics such as pass@k on HumanEval or MBPP and a refusal-rate benchmark would be the next step.
+
+## Known issues
+
+These were found in a code review of the notebook. They do not stop it from running, but they affect how far the Part 2 and Part 3 results should be trusted. Fixing them means rerunning those parts.
+
+**Part 2 (QLoRA SFT)**
+- **Loss is probably not response-only.** `completion_only_loss=True` has no effect on a single `text` column, so the model most likely trains on the prompt tokens too. Use `prompt`/`completion` columns or `assistant_only_loss=True` with chat-format messages to train on the response only.
+- **Precision mismatch on T4.** T4 GPUs do not support bf16 natively, yet training uses `bf16=True` with fp16 4-bit compute. This likely explains the slow training (about 53 min for 2,500 samples). Use fp16 consistently.
+- **Train/test prompt mismatch.** Training uses a longer system prompt than the test prompts, and the hand-written test prompts have a stray newline before `<|im_end|>`.
+- **Minor:** the dataset's `input` column is dropped, there is no validation split, and merging LoRA into a 4-bit model adds small rounding differences.
+- **Check the upload.** The Hugging Face upload cell reported `0.00B` transferred. Confirm the adapter files are actually in the repo.
+
+**Part 3 (DPO)**
+- **No held-out data.** All pairs are used for 3 epochs, so "perfect preference accuracy by step ~100" is more likely memorization than alignment. A validation split with held-out preference accuracy is needed.
+- **β was chosen by comparing reward margins across different β values.** DPO rewards are scaled by β, so margins are not comparable across runs. A fair selection needs held-out preference accuracy or a win rate against the SFT model.
+- **Wrong dataset for the safety question.** `truthy-dpo` is about truthfulness, not harmful code (see the takeaway above).
+- **Not reproducible from the saved notebook.** The saved training cell shows the β = 1.0 run. The β = 0.5 adapter loaded for inference comes from an earlier run of the same cell with `beta = 0.5`.
+- **Interpretation:** negative `rewards/chosen` is common in DPO and does not by itself mean the model stopped preferring chosen responses; the β = 0.1 note above should be read with that in mind.
 
 ## Reproducing
 
-The notebook targets **Kaggle** (T4 GPU, Python 3.12) and reads secrets through `kaggle_secrets`.
+The notebook targets **Kaggle** (T4 GPU, Python 3.12 or 3.13) and reads secrets through `kaggle_secrets`.
 
 1. Create a Kaggle notebook with a GPU and upload `nlp_finetuning_fft_qlora.ipynb`.
 2. Add two Kaggle secrets: `HF_TOKEN` and `WANDB_API_KEY`.
